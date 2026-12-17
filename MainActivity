@@ -351,7 +351,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (out.length() < 50000) return "Échec du live :\n$error"
-        return save(out, "video/mp2t")
+        return toMp4(out)
+    }
+
+    /** Convertit le TS en MP4 sans réencoder : rapide et sans perte de qualité. */
+    private fun toMp4(ts: File): String {
+        val mp4 = File(ts.parentFile, ts.nameWithoutExtension + ".mp4")
+        try {
+            val packages = File(noBackupFilesDir, "youtubedl-android/packages")
+            val builder = ProcessBuilder(
+                File(applicationInfo.nativeLibraryDir, "libffmpeg.so").absolutePath,
+                "-y", "-i", ts.absolutePath,
+                "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+                mp4.absolutePath
+            ).redirectErrorStream(true)
+            builder.environment()["LD_LIBRARY_PATH"] = listOf("python", "ffmpeg")
+                .joinToString(":") { File(packages, "$it/usr/lib").absolutePath }
+            val process = builder.start()
+            val output = process.inputStream.bufferedReader().readText()
+            if (process.waitFor() == 0 && mp4.length() > 50000) {
+                ts.delete()
+                return save(mp4, "video/mp4")
+            }
+            return save(ts, "video/mp2t") + "\nConversion MP4 échouée : ${output.takeLast(300)}"
+        } catch (e: Exception) {
+            return save(ts, "video/mp2t") + "\nConversion MP4 échouée : ${e.message}"
+        }
     }
 
     private fun fetch(u: URL): ByteArray {
@@ -409,5 +434,4 @@ class MainActivity : AppCompatActivity() {
         else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
     }
 }
-
 
