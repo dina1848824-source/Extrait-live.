@@ -158,10 +158,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** YouTube exige un moteur JavaScript (QuickJS, fourni par la bibliothèque 0.18.1). */
+    private fun addJs(req: YoutubeDLRequest) {
+        val qjs = File(applicationInfo.nativeLibraryDir, "libqjs.so")
+        if (qjs.exists()) req.addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
+    }
+
     private fun detectStatus(link: String): String? {
         for (c in clients) {
             try {
                 val req = YoutubeDLRequest(link)
+                addJs(req)
                 req.addOption("--no-warnings")
                 req.addOption("--no-playlist")
                 req.addOption("--skip-download")
@@ -258,6 +265,7 @@ class MainActivity : AppCompatActivity() {
             out.delete()
             try {
                 val req = YoutubeDLRequest(link)
+                addJs(req)
                 req.addOption("--no-warnings")
                 req.addOption("--no-part")
                 req.addOption("--no-playlist")
@@ -286,6 +294,7 @@ class MainActivity : AppCompatActivity() {
             val t0 = System.currentTimeMillis()
             try {
                 val req = YoutubeDLRequest(link)
+                addJs(req)
                 req.addOption("--no-warnings")
                 req.addOption("--no-part")
                 req.addOption("--hls-use-mpegts")
@@ -347,3 +356,4 @@ class MainActivity : AppCompatActivity() {
         else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
     }
 }
+
