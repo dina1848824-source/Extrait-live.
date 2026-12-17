@@ -1,10 +1,14 @@
 package com.example.extraitlive
 
-import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Intent
+import android.media.MediaMetadataRetriever
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.view.ViewGroup
+import android.provider.MediaStore
+import android.view.View
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -14,10 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import kotlinx.coroutines.*
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -25,27 +26,33 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var url: EditText
-    private lateinit var load: Button
     private lateinit var web: WebView
     private lateinit var btn: Button
-    private lateinit var cancel: Button
     private lateinit var log: TextView
-    private var startMark = 0L
-    private val latency = 10
+    private lateinit var bar: ProgressBar
+    private var engineReady = false
+    private var busy = false
+    private var recording = false
+    private var stopRequested = false
+    private var vodStart: Double? = null
+    private var vodLink = ""
+    @Volatile private var percent = -1f
+    private val pid = "rec"
+    private val clients = listOf("youtube:player_client=web_safari,mweb", null, "youtube:player_client=tv")
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val d = resources.displayMetrics.density
-        val pad = (8 * d).toInt()
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        url = EditText(this).apply { hint = "Lien du live YouTube"; maxLines = 1 }
-        load = Button(this).apply { text = "Charger" }
-        row.addView(url, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = (8 * d).toInt()
+            setPadding(p, p, p, p)
+        }
+        val row = LinearLayout(this)
+        url = EditText(this).apply { hint = "Lien de la vidéo ou du live YouTube"; maxLines = 1 }
+        val load = Button(this).apply { text = "Charger"; setOnClickListener { loadVideo() } }
+        row.addView(url, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(load)
-
         web = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -53,22 +60,21 @@ class MainActivity : AppCompatActivity() {
             webViewClient = WebViewClient()
             webChromeClient = WebChromeClient()
         }
-
-        btn = Button(this).apply { text = "▶ DÉBUT"; textSize = 22f; isEnabled = false }
-        cancel = Button(this).apply { text = "Annuler le début"; isEnabled = false }
-        log = TextView(this).apply { text = "Initialisation…"; maxLines = 3 }
-
+        btn = Button(this).apply {
+            text = "▶ DÉBUT"; textSize = 22f; isEnabled = false
+            setOnClickListener { onButton() }
+        }
+        bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; visibility = View.GONE
+        }
+        log = TextView(this).apply { text = "Initialisation…" }
         root.addView(row)
-        root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (90 * d).toInt()))
-        root.addView(cancel)
-        root.addView(log)
+        root.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(btn, LinearLayout.LayoutParams(-1, (90 * d).toInt()))
+        root.addView(bar, LinearLayout.LayoutParams(-1, (16 * d).toInt()))
+        root.addView(ScrollView(this).apply { addView(log) }, LinearLayout.LayoutParams(-1, (120 * d).toInt()))
         setContentView(root)
-
         handleShare(intent)
-        load.setOnClickListener { loadVideo() }
-        btn.setOnClickListener { onButton() }
-        cancel.setOnClickListener { resetMark(); log.text = "Début annulé." }
 
         lifecycleScope.launch {
             try {
@@ -76,70 +82,268 @@ class MainActivity : AppCompatActivity() {
                     YoutubeDL.getInstance().init(application)
                     FFmpeg.getInstance().init(application)
                 }
-                btn.isEnabled = true
-                log.text = "Prêt. Charge le live, puis appuie sur DÉBUT quand le passage commence."
-            } catch (e: Exception) { log.text = "Erreur d'initialisation : ${e.message}" }
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handleShare(intent) }
-
-    private fun handleShare(i: Intent?) {
-        if (i?.action == Intent.ACTION_SEND) {
-            i.getStringExtra(Intent.EXTRA_TEXT)?.let { url.setText(it.trim()); web.post { loadVideo() } }
-        }
-    }
-
-    private fun loadVideo() {
-        var link = url.text.toString().trim()
-        if (link.isEmpty()) { log.text = "Colle d'abord le lien du live."; return }
-        if (!link.startsWith("http")) link = "https://$link"
-        web.loadUrl(link)
-    }
-
-    private fun resetMark() { startMark = 0L; btn.text = "▶ DÉBUT"; cancel.isEnabled = false }
-
-    private fun onButton() {
-        val link = url.text.toString().trim()
-        if (link.isEmpty()) { log.text = "Colle d'abord le lien du live."; return }
-        val now = System.currentTimeMillis()
-        if (startMark == 0L) {
-            startMark = now
-            btn.text = "⏹ FIN"
-            cancel.isEnabled = true
-            log.text = "Début marqué à ${SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(now))}. Appuie sur FIN quand le passage se termine."
-        } else {
-            val s = startMark; val e = now
-            resetMark()
-            if ((e - s) < 2000) { log.text = "Extrait trop court."; return }
-            btn.isEnabled = false
-            lifecycleScope.launch {
+                log.text = "Mise à jour du moteur de téléchargement…"
                 try {
-                    val outDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)!!.apply { mkdirs() }
-                    log.text = withContext(Dispatchers.IO) { download(link, s / 1000, e / 1000, outDir) }
-                } catch (ex: Exception) {
-                    log.text = "Échec : ${ex.message}"
-                } finally { btn.isEnabled = true }
+                    withContext(Dispatchers.IO) { YoutubeDL.getInstance().updateYoutubeDL(application) }
+                } catch (_: Exception) {
+                }
+                engineReady = true
+                btn.isEnabled = true
+                log.text = "Prêt. Charge une vidéo ou un live, puis marque DÉBUT et FIN."
+            } catch (e: Exception) {
+                log.text = "Erreur d'initialisation : ${e.message}"
             }
         }
     }
 
-    private fun download(link: String, s: Long, e: Long, outDir: File): String {
-        runOnUiThread { log.text = "Lecture des infos du live…" }
-        val infoReq = YoutubeDLRequest(link).apply { addOption("--dump-json"); addOption("--no-warnings") }
-        val json = JSONObject(YoutubeDL.getInstance().execute(infoReq).out)
-        val liveStart = json.optLong("release_timestamp", 0L)
-        if (liveStart == 0L) return "Impossible de connaître l'heure de début du live."
-        val from = maxOf(0L, s - liveStart - latency)
-        val to = e - liveStart - latency
-        runOnUiThread { log.text = "Téléchargement de ${from}s à ${to}s…" }
-        val req = YoutubeDLRequest(link).apply {
-            addOption("--live-from-start")
-            addOption("--download-sections", "*$from-$to")
-            addOption("--force-keyframes-at-cuts")
-            addOption("-o", outDir.absolutePath + "/extrait_%(id)s_${from}-${to}.%(ext)s")
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShare(intent)
+    }
+
+    private fun handleShare(i: Intent?) {
+        if (i?.action != Intent.ACTION_SEND) return
+        val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        url.setText(t.trim())
+        web.post { loadVideo() }
+    }
+
+    private fun withHttp(t: String) = if (t.isEmpty() || t.startsWith("http")) t else "https://$t"
+
+    private fun loadVideo() {
+        val link = withHttp(url.text.toString().trim())
+        if (link.isEmpty()) log.text = "Colle d'abord le lien de la vidéo." else web.loadUrl(link)
+    }
+
+    private fun currentLink(): String {
+        val w = web.url
+        if (w != null && listOf("watch?v=", "/live/", "/shorts/").any { w.contains(it) }) return w
+        return withHttp(url.text.toString().trim())
+    }
+
+    private fun onButton() {
+        if (busy || !engineReady) return
+        if (recording) {
+            stopRequested = true
+            btn.isEnabled = false
+            log.text = "Arrêt et sauvegarde du fichier…"
+            YoutubeDL.getInstance().destroyProcessById(pid)
+            return
         }
-        YoutubeDL.getInstance().execute(req) { p, _, _ -> runOnUiThread { log.text = "Téléchargement… ${p.toInt()}%" } }
-        return "Terminé. Fichier dans :\n${outDir.absolutePath}"
+        vodStart?.let { markEnd(it); return }
+        val link = currentLink()
+        if (link.isEmpty()) { log.text = "Colle d'abord le lien de la vidéo."; return }
+        busy = true
+        btn.isEnabled = false
+        log.text = "Analyse de la vidéo…"
+        // La position est lue tout de suite, avant l'analyse, pour ne pas décaler le début.
+        readTime { t ->
+            lifecycleScope.launch {
+                val status = withContext(Dispatchers.IO) { detectStatus(link) }
+                busy = false
+                btn.isEnabled = true
+                when {
+                    status == "is_upcoming" -> log.text = "Ce live n'a pas encore commencé."
+                    status == "is_live" -> startRecording(link)
+                    t == -2.0 -> log.text = "Une publicité est en cours. Attends la fin, puis appuie sur DÉBUT."
+                    t < 0 -> log.text = "Lance d'abord la lecture de la vidéo, puis réessaie."
+                    else -> {
+                        vodStart = t
+                        vodLink = link
+                        btn.text = "⏹ FIN"
+                        log.text = "Début marqué à ${fmt(t)}. Appuie sur FIN à la fin du passage."
+                    }
+                }
+            }
+        }
+    }
+
+    private fun detectStatus(link: String): String? {
+        for (c in clients) {
+            try {
+                val req = YoutubeDLRequest(link)
+                req.addOption("--no-warnings")
+                req.addOption("--no-playlist")
+                req.addOption("--skip-download")
+                req.addOption("--print", "%(live_status)s")
+                if (c != null) req.addOption("--extractor-args", c)
+                val out = YoutubeDL.getInstance().execute(req).out
+                out.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }?.let { return it }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun readTime(cb: (Double) -> Unit) {
+        val js = "(function(){if(document.querySelector('.ad-showing'))return -2;" +
+            "var v=document.querySelector('video');return v?v.currentTime:-1;})()"
+        web.evaluateJavascript(js) { r -> cb(r?.trim('"')?.toDoubleOrNull() ?: -1.0) }
+    }
+
+    private fun markEnd(start: Double) {
+        readTime { end ->
+            if (end < 0) {
+                log.text = "Position illisible (publicité ?). Réessaie."
+            } else if (end <= start + 1) {
+                log.text = "La fin doit être après le début (${fmt(start)})."
+            } else {
+                vodStart = null
+                busy = true
+                btn.isEnabled = false
+                val out = newFile("mp4")
+                download(out, "Téléchargement de ${fmt(start)} à ${fmt(end)}") {
+                    downloadSection(vodLink, start, end, out)
+                }
+            }
+        }
+    }
+
+    private fun startRecording(link: String) {
+        recording = true
+        stopRequested = false
+        btn.text = "⏹ FIN"
+        val out = newFile("ts")
+        download(out, "Enregistrement du live (appuie sur FIN pour arrêter)") { record(link, out) }
+    }
+
+    /** Lance la tâche et affiche la barre, le temps écoulé, la taille et la vitesse. */
+    private fun download(out: File, title: String, task: () -> String) {
+        percent = -1f
+        bar.isIndeterminate = true
+        bar.visibility = View.VISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val base = out.nameWithoutExtension
+        val ticker = lifecycleScope.launch {
+            val t0 = System.currentTimeMillis()
+            var last = 0L
+            while (isActive) {
+                delay(1000)
+                val size = out.parentFile?.listFiles()?.filter { it.name.startsWith(base) }?.sumOf { it.length() } ?: 0L
+                val speed = maxOf(0L, size - last)
+                last = size
+                val p = percent
+                if (p > 0f) {
+                    bar.isIndeterminate = false
+                    bar.progress = p.toInt()
+                }
+                log.text = "$title\n" + (if (p > 0f) "${p.toInt()} % · " else "") +
+                    "${mo(size)} Mo · ${mo(speed)} Mo/s · ${fmt((System.currentTimeMillis() - t0) / 1000.0)}"
+            }
+        }
+        lifecycleScope.launch {
+            val msg = withContext(Dispatchers.IO) { task() }
+            ticker.cancel()
+            bar.visibility = View.GONE
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            busy = false
+            recording = false
+            btn.text = "▶ DÉBUT"
+            btn.isEnabled = true
+            log.text = msg
+        }
+    }
+
+    private fun downloadSection(link: String, start: Double, end: Double, out: File): String {
+        val errors = StringBuilder()
+        // D'abord les flux HLS (m3u8), puis les autres formats.
+        val formats = listOf(
+            "b[protocol^=m3u8][height<=720]/bv*[protocol^=m3u8][height<=720]+ba[protocol^=m3u8]",
+            "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b"
+        )
+        var attempt = 0
+        for (f in formats) for (c in clients) {
+            attempt++
+            percent = -1f
+            out.delete()
+            try {
+                val req = YoutubeDLRequest(link)
+                req.addOption("--no-warnings")
+                req.addOption("--no-part")
+                req.addOption("--no-playlist")
+                req.addOption("--force-overwrites")
+                req.addOption("--concurrent-fragments", "8")
+                req.addOption("--download-sections", String.format(Locale.US, "*%.1f-%.1f", start, end))
+                req.addOption("-f", f)
+                req.addOption("--merge-output-format", "mp4")
+                if (c != null) req.addOption("--extractor-args", c)
+                req.addOption("-o", out.absolutePath)
+                YoutubeDL.getInstance().execute(req, pid) { p, _, _ -> if (p > 0f) percent = p }
+                val got = duration(out)
+                if (got >= (end - start) * 0.7) return save(out, "video/mp4")
+                errors.append("Essai $attempt : fichier trop court (${got.toInt()} s)\n")
+            } catch (e: Exception) {
+                errors.append("Essai $attempt : ${e.message?.takeLast(200)}\n")
+            }
+        }
+        out.delete()
+        return "Échec :\n$errors"
+    }
+
+    private fun record(link: String, out: File): String {
+        val errors = StringBuilder()
+        for (c in clients) {
+            val t0 = System.currentTimeMillis()
+            try {
+                val req = YoutubeDLRequest(link)
+                req.addOption("--no-warnings")
+                req.addOption("--no-part")
+                req.addOption("--hls-use-mpegts")
+                req.addOption("--concurrent-fragments", "8")
+                req.addOption("-f", "best[protocol*=m3u8][height<=720]/best[protocol*=m3u8]/best")
+                if (c != null) req.addOption("--extractor-args", c)
+                req.addOption("-o", out.absolutePath)
+                YoutubeDL.getInstance().execute(req, pid) { _, _, _ -> }
+                return save(out, "video/mp2t")
+            } catch (e: Exception) {
+                if (stopRequested || System.currentTimeMillis() - t0 > 20000) return save(out, "video/mp2t")
+                errors.append("${e.message?.takeLast(200)}\n")
+            }
+        }
+        return "Échec :\n$errors"
+    }
+
+    private fun duration(f: File): Double {
+        if (!f.exists()) return 0.0
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(f.absolutePath)
+            (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000.0
+        } catch (_: Exception) {
+            0.0
+        } finally {
+            r.release()
+        }
+    }
+
+    private fun save(f: File, mime: String): String {
+        if (!f.exists() || f.length() < 50000) return "Rien d'enregistré (extrait trop court ou échec)."
+        if (Build.VERSION.SDK_INT < 29) return "Terminé. Fichier : ${f.absolutePath}"
+        return try {
+            val v = ContentValues().apply {
+                put("_display_name", f.name)
+                put("mime_type", mime)
+                put("relative_path", Environment.DIRECTORY_DOWNLOADS + "/ExtraitLive")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)!!
+            contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+            "Terminé. Fichier dans Téléchargements/ExtraitLive :\n${f.name}"
+        } catch (_: Exception) {
+            "Terminé, mais la copie a échoué. Fichier : ${f.absolutePath}"
+        }
+    }
+
+    private fun newFile(ext: String): File {
+        val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)!!.apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        return File(dir, "extrait_$stamp.$ext")
+    }
+
+    private fun mo(b: Long) = String.format(Locale.US, "%.1f", b / 1048576.0)
+
+    private fun fmt(sec: Double): String {
+        val s = sec.toInt()
+        return if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+        else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
     }
 }
