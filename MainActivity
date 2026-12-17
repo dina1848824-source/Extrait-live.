@@ -20,6 +20,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.*
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -33,7 +35,7 @@ class MainActivity : AppCompatActivity() {
     private var engineReady = false
     private var busy = false
     private var recording = false
-    private var stopRequested = false
+    @Volatile private var stopRequested = false
     private var vodStart: Double? = null
     private var vodLink = ""
     @Volatile private var percent = -1f
@@ -127,12 +129,12 @@ class MainActivity : AppCompatActivity() {
             stopRequested = true
             btn.isEnabled = false
             log.text = "Arrêt et sauvegarde du fichier…"
-            YoutubeDL.getInstance().destroyProcessById(pid)
             return
         }
         vodStart?.let { markEnd(it); return }
         val link = currentLink()
         if (link.isEmpty()) { log.text = "Colle d'abord le lien de la vidéo."; return }
+        val pressedAt = System.currentTimeMillis()
         busy = true
         btn.isEnabled = false
         log.text = "Analyse de la vidéo…"
@@ -144,7 +146,7 @@ class MainActivity : AppCompatActivity() {
                 btn.isEnabled = true
                 when {
                     status == "is_upcoming" -> log.text = "Ce live n'a pas encore commencé."
-                    status == "is_live" -> startRecording(link)
+                    status == "is_live" -> startRecording(link, pressedAt)
                     t == -2.0 -> log.text = "Une publicité est en cours. Attends la fin, puis appuie sur DÉBUT."
                     t < 0 -> log.text = "Lance d'abord la lecture de la vidéo, puis réessaie."
                     else -> {
@@ -206,12 +208,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startRecording(link: String) {
+    private fun startRecording(link: String, pressedAt: Long) {
         recording = true
         stopRequested = false
         btn.text = "⏹ FIN"
         val out = newFile("ts")
-        download(out, "Enregistrement du live (appuie sur FIN pour arrêter)") { record(link, out) }
+        download(out, "Enregistrement du live (appuie sur FIN pour arrêter)") { record(link, out, pressedAt) }
     }
 
     /** Lance la tâche et affiche la barre, le temps écoulé, la taille et la vitesse. */
@@ -288,28 +290,79 @@ class MainActivity : AppCompatActivity() {
         return "Échec :\n$errors"
     }
 
-    private fun record(link: String, out: File): String {
-        val errors = StringBuilder()
+    /** Live : on récupère le flux HLS puis on enregistre les segments nous-mêmes jusqu'à FIN. */
+    private fun record(link: String, out: File, pressedAt: Long): String {
+        var error = "flux du live introuvable"
+        var stream: String? = null
         for (c in clients) {
-            val t0 = System.currentTimeMillis()
             try {
                 val req = YoutubeDLRequest(link)
                 addJs(req)
                 req.addOption("--no-warnings")
-                req.addOption("--no-part")
-                req.addOption("--hls-use-mpegts")
-                req.addOption("--concurrent-fragments", "8")
-                req.addOption("-f", "best[protocol*=m3u8][height<=720]/best[protocol*=m3u8]/best")
+                req.addOption("--no-playlist")
+                req.addOption("-f", "b[protocol^=m3u8][height<=720]/b[protocol^=m3u8]")
+                req.addOption("--print", "urls")
                 if (c != null) req.addOption("--extractor-args", c)
-                req.addOption("-o", out.absolutePath)
-                YoutubeDL.getInstance().execute(req, pid) { _, _, _ -> }
-                return save(out, "video/mp2t")
+                stream = YoutubeDL.getInstance().execute(req).out.lines()
+                    .map { it.trim() }.lastOrNull { it.startsWith("http") }
+                if (stream != null) break
             } catch (e: Exception) {
-                if (stopRequested || System.currentTimeMillis() - t0 > 20000) return save(out, "video/mp2t")
-                errors.append("${e.message?.takeLast(200)}\n")
+                error = e.message?.takeLast(200) ?: error
             }
         }
-        return "Échec :\n$errors"
+        val playlist = stream ?: return "Échec du live :\n$error"
+
+        var next = -1L
+        var failures = 0
+        out.outputStream().use { file ->
+            while (true) {
+                // Lu avant la liste : après FIN, on fait encore un dernier passage.
+                val last = stopRequested
+                try {
+                    val base = URL(playlist)
+                    val lines = String(fetch(base)).lines().map { it.trim() }
+                    val first = lines.firstOrNull { it.startsWith("#EXT-X-MEDIA-SEQUENCE:") }
+                        ?.substringAfter(':')?.toLong() ?: 0L
+                    val segments = lines.filter { it.isNotEmpty() && !it.startsWith("#") }
+                    if (next < 0) {
+                        val length = lines.firstOrNull { it.startsWith("#EXT-X-TARGETDURATION:") }
+                            ?.substringAfter(':')?.toDoubleOrNull() ?: 5.0
+                        // Revient au moment de l'appui sur DÉBUT, avec une petite marge.
+                        val back = ((System.currentTimeMillis() - pressedAt) / 1000.0 / length).toInt() + 3
+                        next = first + maxOf(0, segments.size - back)
+                        lines.firstOrNull { it.startsWith("#EXT-X-MAP:") }?.let {
+                            file.write(fetch(URL(base, it.substringAfter("URI=\"").substringBefore('"'))))
+                        }
+                    }
+                    segments.forEachIndexed { i, segment ->
+                        if (first + i >= next) {
+                            file.write(fetch(URL(base, segment)))
+                            next = first + i + 1
+                        }
+                    }
+                    failures = 0
+                    if (lines.contains("#EXT-X-ENDLIST")) break
+                } catch (e: Exception) {
+                    error = e.message ?: "erreur réseau"
+                    if (++failures >= 5) break
+                }
+                if (last) break
+                Thread.sleep(2000)
+            }
+        }
+        if (out.length() < 50000) return "Échec du live :\n$error"
+        return save(out, "video/mp2t")
+    }
+
+    private fun fetch(u: URL): ByteArray {
+        val con = u.openConnection() as HttpURLConnection
+        con.connectTimeout = 15000
+        con.readTimeout = 15000
+        return try {
+            con.inputStream.use { it.readBytes() }
+        } finally {
+            con.disconnect()
+        }
     }
 
     private fun duration(f: File): Double {
@@ -356,4 +409,5 @@ class MainActivity : AppCompatActivity() {
         else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
     }
 }
+
 
